@@ -4,7 +4,7 @@
 
 YoloWebAgentStarter is a local, single-user YOLO dataset workspace for a lightweight end-to-end workflow covering image/video-frame import, manual annotation, data validation, YOLO/COCO exchange, local training, native YOLO evaluation, and managed model artifacts, with an assistant grounded in tool evidence.
 
-A commercial edition is also available. For details, use the contact information below; the official website link will be added later.
+Visit the [company website](http://opencvxuetang.com/) and the [VisionAgent commercial edition product page](http://opencvxuetang.com/products/visionagent/index.html). For inquiries, use the contact information below.
 
 ![AI Vision Product Matrix: YoloWebAgentStarter, VisionAgent, and UniversalVision AI](docs/assets/ai-vision-product-matrix.png)
 
