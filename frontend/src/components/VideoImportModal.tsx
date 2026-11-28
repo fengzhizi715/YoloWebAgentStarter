@@ -34,18 +34,34 @@ export function VideoImportContent({ onClose, onCompleted }: { onClose: () => vo
   const [error, setError] = useState("");
   const [draggingVideo, setDraggingVideo] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const reportedTask = useRef<string>();
   const isQueued = Boolean(task?.status === "pending" && task.start_requested);
 
   useEffect(() => {
     if (!task || (task.status !== "running" && !(task.status === "pending" && task.start_requested))) return;
-    const interval = window.setInterval(() => {
-      api.getVideoImport(task.id).then((next) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const poll = async () => {
+      try {
+        const next = await api.getVideoImport(task.id, signal);
+        if (signal.aborted) return;
         setTask(next);
-        if (next.status === "completed") void onCompleted(next);
-      }).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "无法读取导入进度。"));
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [task?.id, task?.status, task?.start_requested, onCompleted]);
+        if (next.status === "completed" || next.status === "failed") return;
+      } catch (reason) {
+        if (signal.aborted) return;
+        setError(reason instanceof Error ? reason.message : "无法读取导入进度。");
+      }
+      timer = window.setTimeout(poll, 1000);
+    };
+    let timer = window.setTimeout(poll, 1000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [task?.id, task?.status, task?.start_requested]);
+
+  useEffect(() => {
+    if (task?.status !== "completed" || reportedTask.current === task.id) return;
+    reportedTask.current = task.id;
+    void onCompleted(task);
+  }, [task, onCompleted]);
 
   const selectFile = (next?: File) => {
     if (!next) return;

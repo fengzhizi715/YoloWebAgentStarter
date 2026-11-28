@@ -72,19 +72,19 @@ export const api = {
     auth_scheme: LLMAuthScheme;
     auth_header_name: string;
   }) => request<LLMConnectionTestResult>("/api/settings/llm/test", json(payload)),
-  listDatasets: () => request<Dataset[]>("/api/datasets"),
+  listDatasets: (signal?: AbortSignal) => request<Dataset[]>("/api/datasets", { signal }),
   createDataset: (name: string, taskType: TaskType, description?: string) =>
     request<Dataset>("/api/datasets", json({ name, task_type: taskType, description: description || null })),
   deleteDataset: (datasetId: string) => request<void>(`/api/datasets/${datasetId}`, { method: "DELETE" }),
-  listClasses: (datasetId: string) => request<ClassLabel[]>(`/api/datasets/${datasetId}/classes`),
+  listClasses: (datasetId: string, signal?: AbortSignal) => request<ClassLabel[]>(`/api/datasets/${datasetId}/classes`, { signal }),
   createClass: (datasetId: string, name: string, color = "#22c55e") =>
     request<ClassLabel>(`/api/datasets/${datasetId}/classes`, json({ name, color })),
-  listImages: async (datasetId: string) => {
+  listImages: async (datasetId: string, signal?: AbortSignal) => {
     const pageSize = 500;
-    const first = await request<ImagePage>(`/api/datasets/${datasetId}/images?offset=0&limit=${pageSize}`);
+    const first = await request<ImagePage>(`/api/datasets/${datasetId}/images?offset=0&limit=${pageSize}`, { signal });
     if (first.total <= first.items.length) return first;
     const offsets = Array.from({ length: Math.ceil((first.total - first.items.length) / pageSize) }, (_, index) => first.items.length + index * pageSize);
-    const pages = await Promise.all(offsets.map((offset) => request<ImagePage>(`/api/datasets/${datasetId}/images?offset=${offset}&limit=${pageSize}`)));
+    const pages = await Promise.all(offsets.map((offset) => request<ImagePage>(`/api/datasets/${datasetId}/images?offset=${offset}&limit=${pageSize}`, { signal })));
     return { total: first.total, items: [first, ...pages].flatMap((page) => page.items) };
   },
   uploadImages: async (datasetId: string, files: File[], split: SplitName) => {
@@ -102,8 +102,8 @@ export const api = {
   autoSplitImages: (datasetId: string, data: { train_ratio: number; val_ratio: number; test_ratio: number; seed: number }) => request<{ updated: number; split_counts: Record<SplitName, number> }>(`/api/datasets/${datasetId}/images/auto-split`, json(data)),
   scanImages: (datasetId: string, path: string, split: SplitName) =>
     request<{ total_found: number; imported: number; skipped: number; invalid: number }>(`/api/datasets/${datasetId}/images/scan`, json({ path, recursive: true, split })),
-  getAnnotations: (datasetId: string, imageId: string) =>
-    request<Annotation[]>(`/api/datasets/${datasetId}/images/${imageId}/annotations`),
+  getAnnotations: (datasetId: string, imageId: string, signal?: AbortSignal) =>
+    request<Annotation[]>(`/api/datasets/${datasetId}/images/${imageId}/annotations`, { signal }),
   replaceAnnotations: (datasetId: string, imageId: string, annotations: unknown[]) =>
     request<Annotation[]>(`/api/datasets/${datasetId}/images/${imageId}/annotations`, {
       method: "PUT",
@@ -132,7 +132,7 @@ export const api = {
     form.append("test_ratio", String(payload.testRatio));
     return request<VideoImportTask>("/api/video-imports", { method: "POST", body: form });
   },
-  getVideoImport: (taskId: string) => request<VideoImportTask>(`/api/video-imports/${taskId}`),
+  getVideoImport: (taskId: string, signal?: AbortSignal) => request<VideoImportTask>(`/api/video-imports/${taskId}`, { signal }),
   startVideoImport: (taskId: string) => request<VideoImportTask>(`/api/video-imports/${taskId}/start`, { method: "POST" }),
   retryVideoImport: (taskId: string) => request<VideoImportTask>(`/api/video-imports/${taskId}/retry`, { method: "POST" }),
   importYolo: async (file: File, name: string, taskType: TaskType) => {
@@ -193,10 +193,10 @@ export const api = {
   modelEvaluationArtifactUrl: (modelId: string, evaluationId: string, artifact: "confusion_matrix" | "pr_curve" | "box_pr_curve" | "mask_pr_curve" | "predictions") => apiUrl(`/api/models/${modelId}/evaluations/${evaluationId}/artifacts/${artifact}`),
   compareModels: (baselineModelId: string, candidateModelId: string) => request<ModelComparison>("/api/models/compare", json({ baseline_model_id: baselineModelId, candidate_model_id: candidateModelId })),
   downloadModelUrl: (modelId: string) => apiUrl(`/api/models/${modelId}/download`),
-  runtimeLogs: (options: { lines?: number; level?: string } = {}) => {
+  runtimeLogs: (options: { lines?: number; level?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (options.lines) query.set("lines", String(options.lines));
     if (options.level) query.set("level", options.level);
-    return request<RuntimeLogResponse>(`/api/logs/runtime${query.toString() ? `?${query.toString()}` : ""}`);
+    return request<RuntimeLogResponse>(`/api/logs/runtime${query.toString() ? `?${query.toString()}` : ""}`, { signal });
   },
 };

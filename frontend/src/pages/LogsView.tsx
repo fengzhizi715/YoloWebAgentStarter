@@ -8,22 +8,53 @@ const text = {
   en: { eyebrow: "OPERATIONS", title: "Logs", subtitle: "Review local backend runtime logs for training, annotation, and service issues.", refresh: "Refresh", search: "Search log content…", all: "All", lines: "Lines", viewer: "Runtime logs", path: "Log file", empty: "No logs yet.", loaded: "Loaded", copy: "Copy path", copied: "Path copied", total: "Total", info: "Info", warn: "Warnings", error: "Errors" },
 } as const;
 
+const logLevels = ["INFO", "WARNING", "ERROR"];
+const logLineCounts = [100, 300, 1000];
+const filtersKey = "ywa.logs.filters";
+
+function restoreFilters() {
+  try {
+    const saved = JSON.parse(window.sessionStorage.getItem(filtersKey) ?? "null") as { level?: unknown; lineCount?: unknown; search?: unknown } | null;
+    return {
+      level: typeof saved?.level === "string" && logLevels.includes(saved.level) ? saved.level : "",
+      lineCount: typeof saved?.lineCount === "number" && logLineCounts.includes(saved.lineCount) ? saved.lineCount : 300,
+      search: typeof saved?.search === "string" ? saved.search : "",
+    };
+  } catch {
+    return { level: "", lineCount: 300, search: "" };
+  }
+}
+
 export function LogsView({ locale }: { locale: AppLocale }) {
   const copy = text[locale];
   const [result, setResult] = useState<RuntimeLogResponse>({ path: "", level: null, lines: [] });
-  const [level, setLevel] = useState("");
-  const [lineCount, setLineCount] = useState(300);
-  const [search, setSearch] = useState("");
+  const [filters, setFilters] = useState(restoreFilters);
+  const { level, lineCount, search } = filters;
+  const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const load = async () => {
-    setLoading(true); setError("");
-    try { setResult(await api.runtimeLogs({ lines: lineCount, level: level || undefined })); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "Request failed"); }
-    finally { setLoading(false); }
-  };
-  useEffect(() => { void load(); }, [level, lineCount]);
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(filtersKey, JSON.stringify(filters));
+    } catch {
+      // Filtering still works when the browser blocks storage.
+    }
+  }, [filters]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setLoading(true);
+    setError("");
+    api.runtimeLogs({ lines: lineCount, level: level || undefined }, signal)
+      .then((next) => { if (!signal.aborted) setResult(next); })
+      .catch((reason: unknown) => {
+        if (!signal.aborted) setError(reason instanceof Error ? reason.message : "Request failed");
+      })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [level, lineCount, reload]);
   const visibleLines = useMemo(() => {
     const query = search.trim().toLowerCase();
     return query ? result.lines.filter((line) => line.toLowerCase().includes(query)) : result.lines;
@@ -32,10 +63,19 @@ export function LogsView({ locale }: { locale: AppLocale }) {
   const copyPath = async () => { if (result.path) await navigator.clipboard?.writeText(result.path); };
 
   return <main className="logs-layout">
-    <header className="logs-head"><div><span className="eyebrow">{copy.eyebrow}</span><h1>{copy.title}</h1><p>{copy.subtitle}</p></div><div className="header-actions"><button className="button" onClick={() => void load()} disabled={loading}>{copy.refresh}</button><button className="button" onClick={() => void copyPath()} disabled={!result.path}>{copy.copy}</button></div></header>
+    <header className="logs-head"><div><span className="eyebrow">{copy.eyebrow}</span><h1>{copy.title}</h1><p>{copy.subtitle}</p></div><div className="header-actions"><button className="button" onClick={() => setReload((previous) => previous + 1)} disabled={loading}>{copy.refresh}</button><button className="button" onClick={() => void copyPath()} disabled={!result.path}>{copy.copy}</button></div></header>
     {error && <div className="validation invalid"><span>{error}</span></div>}
     <section className="logs-summary"><span><small>{copy.total}</small><strong>{result.lines.length}</strong></span><span><small>{copy.info}</small><strong>{counts.info}</strong></span><span><small>{copy.warn}</small><strong>{counts.warn}</strong></span><span><small>{copy.error}</small><strong>{counts.error}</strong></span></section>
-    <section className="panel logs-toolbar"><label>{copy.search}<input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={copy.search} /></label><label>{copy.lines}<select value={lineCount} onChange={(event) => setLineCount(Number(event.target.value))}><option value={100}>100</option><option value={300}>300</option><option value={1000}>1000</option></select></label><div className="log-levels"><button className={!level ? "active" : ""} onClick={() => setLevel("")}>{copy.all}</button>{["INFO", "WARNING", "ERROR"].map((item) => <button key={item} className={level === item ? "active" : ""} onClick={() => setLevel(item)}>{item}</button>)}</div></section>
+    <section className="panel logs-toolbar">
+      <label>{copy.search}<input value={search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder={copy.search} /></label>
+      <label>{copy.lines}<select value={lineCount} onChange={(event) => setFilters({ ...filters, lineCount: Number(event.target.value) })}>
+        {logLineCounts.map((count) => <option key={count} value={count}>{count}</option>)}
+      </select></label>
+      <div className="log-levels">
+        <button type="button" className={!level ? "active" : ""} onClick={() => setFilters({ ...filters, level: "" })}>{copy.all}</button>
+        {logLevels.map((item) => <button type="button" key={item} className={level === item ? "active" : ""} onClick={() => setFilters({ ...filters, level: item })}>{item}</button>)}
+      </div>
+    </section>
     <section className="panel logs-panel"><header><div><h2>{copy.viewer}</h2><p>{copy.loaded} {visibleLines.length}{search ? ` / ${result.lines.length}` : ""}</p></div><code title={result.path}>{copy.path}: {result.path || "—"}</code></header>{loading ? <p className="muted">…</p> : visibleLines.length ? <pre>{visibleLines.join("\n")}</pre> : <p className="logs-empty">{copy.empty}</p>}</section>
   </main>;
 }

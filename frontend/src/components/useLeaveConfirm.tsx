@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 type LeaveAction = { onConfirm: () => void };
 
@@ -9,6 +9,8 @@ type LeaveAction = { onConfirm: () => void };
  */
 export function useLeaveConfirm(isDirty: boolean) {
   const [pending, setPending] = useState<LeaveAction | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const isOpen = pending !== null;
 
   const requestLeave = useCallback((onProceed: () => void) => {
     if (!isDirty) {
@@ -25,7 +27,15 @@ export function useLeaveConfirm(isDirty: boolean) {
 
   const cancelLeave = useCallback(() => setPending(null), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const element = dialogRef.current;
+    if (!isOpen || !element) return;
+    if (element.showModal) element.showModal();
+    else element.open = true;
+    return () => element.close?.();
+  }, [isOpen]);
+
+  useLayoutEffect(() => {
     if (!isDirty) return undefined;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
@@ -36,15 +46,17 @@ export function useLeaveConfirm(isDirty: boolean) {
   }, [isDirty]);
 
   const dialog = pending ? (
-    <div className="modal-backdrop leave-confirm-backdrop" role="presentation" onMouseDown={cancelLeave}>
-      <section
-        className="dataset-dialog leave-confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="leave-confirm-title"
-        aria-describedby="leave-confirm-description"
-        onMouseDown={(event) => event.stopPropagation()}
-      >
+    <dialog
+      ref={dialogRef}
+      className="modal-backdrop leave-confirm-backdrop"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="leave-confirm-title"
+      aria-describedby="leave-confirm-description"
+      onCancel={(event) => { event.preventDefault(); cancelLeave(); }}
+      onMouseDown={(event) => { if (event.target === event.currentTarget) cancelLeave(); }}
+    >
+      <section className="dataset-dialog leave-confirm-dialog">
         <header>
           <div>
             <span className="eyebrow">UNSAVED ANNOTATION</span>
@@ -53,11 +65,11 @@ export function useLeaveConfirm(isDirty: boolean) {
           </div>
         </header>
         <footer>
-          <button className="button" type="button" onClick={cancelLeave}>继续编辑</button>
+          <button className="button" type="button" autoFocus onClick={cancelLeave}>继续编辑</button>
           <button className="button danger" type="button" onClick={confirmLeave}>放弃修改</button>
         </footer>
       </section>
-    </div>
+    </dialog>
   ) : null;
 
   return { requestLeave, dialog };

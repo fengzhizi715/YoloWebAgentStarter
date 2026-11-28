@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AnnotationCanvas, type AnnotationDraft } from "./annotation/AnnotationCanvas";
 import { api, apiUrl } from "./api/client";
 import { StarterShell, type StarterSection } from "./components/StarterShell";
-import { useLeaveConfirm } from "./components/useLeaveConfirm";
 import { TrainingView } from "./pages/TrainingView";
 import { ModelsView } from "./pages/ModelsView";
 import { SettingsView } from "./pages/SettingsView";
@@ -11,293 +10,230 @@ import { AgentView, type AgentPageContext } from "./pages/AgentView";
 import { AutoAnnotationModal } from "./components/AutoAnnotationModal";
 import { ImportCenterModal } from "./components/ImportCenterModal";
 import { readLocale, saveLocale, type AppLocale } from "./locale";
+import { useWorkspaceNavigation } from "./workspaceNavigation";
 import type { Annotation, BBox, ClassLabel, Dataset, DatasetQualityReport, DuplicateReport, ImageItem, SamCapabilities, SamPrediction, SplitName, TaskType, ValidationReport } from "./types";
 
-type View = "workspace" | "annotation" | "training" | "models" | "agent" | "settings-llm" | "settings-sam" | "settings-language" | "logs";
+type SettingsRoute = "settings-llm" | "settings-sam" | "settings-language";
 type CardReportKind = "validation" | "quality" | "duplicates";
 const ANNOTATION_IMAGE_PAGE_SIZE = 20;
+const settingsTabKey = "ywa.settings.tab";
+
+function isSettings(view: string | null): view is SettingsRoute {
+  return view === "settings-llm" || view === "settings-sam" || view === "settings-language";
+}
+
+function restoreSettingsTab(): SettingsRoute {
+  try {
+    const saved = window.sessionStorage.getItem(settingsTabKey);
+    if (isSettings(saved)) return saved;
+  } catch {
+    // The settings page can still open with the default tab.
+  }
+  return "settings-llm";
+}
 
 export default function App() {
   const [datasets, setDatasets] = useState<Dataset[]>([]);
-  const [selected, setSelected] = useState<Dataset>();
-  const [classes, setClasses] = useState<ClassLabel[]>([]);
-  const [images, setImages] = useState<ImageItem[]>([]);
-  const [selectedImage, setSelectedImage] = useState<ImageItem>();
-  const [annotations, setAnnotations] = useState<Annotation[]>([]);
-  const [view, setView] = useState<View>("workspace");
-  const [activeClassId, setActiveClassId] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [loadingDatasets, setLoadingDatasets] = useState(true);
+  const [datasetError, setDatasetError] = useState("");
+  const [pendingActions, setPendingActions] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [samCapabilities, setSamCapabilities] = useState<SamCapabilities>();
   const [locale, setLocale] = useState<AppLocale>(() => readLocale());
-  const [annotationDirty, setAnnotationDirty] = useState(false);
   const [focusTrainingTaskId, setFocusTrainingTaskId] = useState<string>();
   const [focusModelId, setFocusModelId] = useState<string>();
-  const [agentFocus, setAgentFocus] = useState<AgentPageContext>({});
-  const { requestLeave, dialog: leaveDialog } = useLeaveConfirm(view === "annotation" && annotationDirty);
+  const datasetRequest = useRef(0);
+  const latestAction = useRef(0);
+  const clearFeedback = useCallback(() => { setError(""); setNotice(""); }, []);
+  const { route, current, navigate, setAnnotationDirty, dialog: leaveDialog } = useWorkspaceNavigation(clearFeedback);
+  const { view, datasetId } = route;
+  const [lastSettings, setLastSettings] = useState(() => isSettings(view) ? view : restoreSettingsTab());
+  const selected = datasets.find((dataset) => dataset.id === datasetId);
+  const canUseFirstDataset = view === "training" || view === "models";
+  const displayedDataset = !datasetId && canUseFirstDataset ? datasets[0] : selected;
+  const atDatasetHome = view === "workspace";
+  const wasAtDatasetHome = useRef(atDatasetHome);
+  const activeSection: StarterSection = view === "annotation" ? "workspace" : isSettings(view) ? "settings" : view;
 
-  const refreshDatasets = async () => {
-    const result = await api.listDatasets();
-    setDatasets(result);
-    if (result.length > 0) setNotice("");
-    if (selected) {
-      const current = result.find((dataset) => dataset.id === selected.id);
-      if (current) setSelected(current);
+  const refreshDatasets = useCallback(async (signal?: AbortSignal) => {
+    const request = ++datasetRequest.current;
+    try {
+      const items = await api.listDatasets(signal);
+      if (!signal?.aborted && request === datasetRequest.current) {
+        setDatasets(items);
+        setDatasetError("");
+      }
+      return items;
+    } catch (reason) {
+      if (!signal?.aborted && request === datasetRequest.current) setDatasetError(errorMessage(reason));
+      throw reason;
+    } finally {
+      if (!signal?.aborted && request === datasetRequest.current) setLoadingDatasets(false);
     }
-  };
-
-  const loadDataset = async (dataset: Dataset, nextView: View = "workspace") => {
-    setNotice("");
-    setSelected(dataset);
-    setView(nextView);
-    setSelectedImage(undefined);
-    const [nextClasses, nextImages] = await Promise.all([api.listClasses(dataset.id), api.listImages(dataset.id)]);
-    setClasses(nextClasses);
-    setImages(nextImages.items);
-    // A class id belongs to one dataset. Reusing the previous dataset's
-    // active id leaves the annotation canvas without a valid label.
-    setActiveClassId(nextClasses[0]?.id || "");
-  };
-
-  const createDatasetClass = async (name: string, color: string): Promise<ClassLabel | undefined> => {
-    if (!selected) return undefined;
-    const datasetId = selected.id;
-    return runResult(async () => {
-      const created = await api.createClass(datasetId, name, color);
-      setClasses((items) => [...items, created].sort((left, right) => left.class_index - right.class_index));
-      setSelected((current) => current?.id === datasetId ? { ...current, class_count: current.class_count + 1 } : current);
-      setActiveClassId(created.id);
-      setNotice(`已新增类别“${created.name}”`);
-      return created;
-    });
-  };
-
-  useEffect(() => {
-    saveLocale(locale);
-  }, [locale]);
-
-  useEffect(() => {
-    refreshDatasets().catch((reason: unknown) => setError(errorMessage(reason)));
-    api.getSystemInfo().then((info) => setSamCapabilities(info.sam)).catch((reason: unknown) => setError(errorMessage(reason)));
   }, []);
 
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try { await action(); } catch (reason) { setError(errorMessage(reason)); } finally { setBusy(false); }
-  };
+  useEffect(() => { saveLocale(locale); }, [locale]);
 
-  const runResult = async <T,>(action: () => Promise<T>): Promise<T | undefined> => {
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try { return await action(); } catch (reason) { setError(errorMessage(reason)); return undefined; } finally { setBusy(false); }
-  };
-
-  const openImage = async (image: ImageItem) => {
-    if (!selected) return;
-    const proceed = () => void run(async () => {
-      setSelectedImage(image);
-      setAnnotations(await api.getAnnotations(selected.id, image.id));
-      setView("annotation");
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshDatasets(controller.signal).catch(() => undefined);
+    api.getSystemInfo().then((info) => {
+      if (!controller.signal.aborted) setSamCapabilities(info.sam);
+    }).catch((reason: unknown) => {
+      if (!controller.signal.aborted) setError(errorMessage(reason));
     });
-    if (view === "annotation" && annotationDirty) {
-      requestLeave(() => {
-        setAnnotationDirty(false);
-        proceed();
-      });
-      return;
+    return () => controller.abort();
+  }, [refreshDatasets]);
+
+  useEffect(() => {
+    const returningHome = atDatasetHome && !wasAtDatasetHome.current;
+    wasAtDatasetHome.current = atDatasetHome;
+    if (returningHome) void refreshDatasets().catch(() => undefined);
+  }, [atDatasetHome, refreshDatasets]);
+
+  useEffect(() => {
+    if (!isSettings(view)) return;
+    setLastSettings(view);
+    try {
+      window.sessionStorage.setItem(settingsTabKey, view);
+    } catch {
+      // The current app instance still retains the active tab.
     }
-    proceed();
-  };
+  }, [view]);
 
-  const saveAnnotations = async (drafts: AnnotationDraft[]) => {
-    if (!selected || !selectedImage) return;
-    await run(async () => {
-      const saved = await api.replaceAnnotations(selected.id, selectedImage.id, drafts.map(({ id: _id, ...item }) => item));
-      setAnnotations(saved);
-      setImages((items) => items.map((item) => item.id === selectedImage.id ? { ...item, status: saved.length ? "annotated" : "unannotated" } : item));
-      setAnnotationDirty(false);
-      setNotice("标注已保存");
-    });
-  };
-
-  const continueAnnotation = async (dataset: Dataset) => {
-    await run(async () => {
-      await loadDataset(dataset);
-      const nextImages = await api.listImages(dataset.id);
-      const image = nextImages.items.find((item) => item.status === "unannotated") ?? nextImages.items[0];
-      if (!image) {
-        setNotice("该数据集还没有图片可标注。");
-        return;
-      }
-      setSelectedImage(image);
-      setAnnotations(await api.getAnnotations(dataset.id, image.id));
-      setView("annotation");
-    });
-  };
-
-  const displayedDataset = selected;
-  const activeSection: StarterSection =
-    view === "annotation"
-      ? "workspace"
-      : view === "settings-llm" || view === "settings-sam" || view === "settings-language"
-        ? "settings"
-        : view;
-  const navigate = (section: StarterSection) => {
-    const proceed = () => {
-      setNotice("");
-      setError("");
-      if (section === "agent") setAgentFocus({});
-      if ((section === "training" || section === "models") && !selected && datasets[0]) {
-        void loadDataset(datasets[0], section);
-        return;
-      }
-      const globalSection = section === "settings" || section === "logs" || section === "agent";
-      if (!globalSection && section !== "workspace" && !selected) {
-        setNotice("请先创建或选择一个数据集。");
-        return;
-      }
-      setView(section === "settings" ? "settings-llm" : section);
-    };
-    if (view === "annotation" && annotationDirty) {
-      requestLeave(() => {
-        setAnnotationDirty(false);
-        proceed();
-      });
-      return;
+  useEffect(() => {
+    if (canUseFirstDataset && !datasetId && displayedDataset && current.current === route) {
+      navigate({ ...route, datasetId: displayedDataset.id }, true);
     }
-    proceed();
+  }, [canUseFirstDataset, current, datasetId, displayedDataset, navigate, route]);
+
+  const run = async <T,>(action: (isCurrent: () => boolean) => Promise<T>): Promise<T | undefined> => {
+    if (route !== current.current) return;
+    const request = ++latestAction.current;
+    const isCurrent = () => route === current.current && request === latestAction.current;
+    setPendingActions((count) => count + 1);
+    clearFeedback();
+    try {
+      const result = await action(isCurrent);
+      return isCurrent() ? result : undefined;
+    } catch (reason) {
+      if (isCurrent()) setError(errorMessage(reason));
+      return undefined;
+    } finally {
+      setPendingActions((count) => count - 1);
+    }
   };
 
-  const resolveDataset = async (datasetId: string): Promise<Dataset | undefined> => {
-    const current = datasets.find((item) => item.id === datasetId) || selected;
-    if (current?.id === datasetId) return current;
-    const items = await api.listDatasets();
-    setDatasets(items);
-    return items.find((item) => item.id === datasetId);
-  };
-
-  const openAgentDataset = async (datasetId: string) => {
-    await run(async () => {
-      const dataset = await resolveDataset(datasetId);
-      if (!dataset) {
-        setError(`未找到数据集 ${datasetId}`);
-        return;
-      }
-      await loadDataset(dataset, "workspace");
+  const navigateMenu = (section: StarterSection) => {
+    if (section === view || (section === "settings" && isSettings(view))) return;
+    const keepDatasetId = section === "workspace" && !loadingDatasets && !datasetError ? selected?.id : datasetId;
+    navigate({
+      view: section === "settings" ? lastSettings : section,
+      datasetId: keepDatasetId ?? (section === "training" || section === "models" ? datasets[0]?.id : undefined),
     });
   };
 
-  const openAgentTrainingTask = async (datasetId: string | undefined, taskId: string) => {
-    await run(async () => {
-      let targetId = datasetId;
-      if (!targetId) {
-        const tasks = await api.listTrainingTasks();
-        targetId = tasks.items.find((item) => item.id === taskId)?.dataset_id;
-      }
-      if (!targetId) {
-        setError(`未找到训练任务 ${taskId} 所属数据集`);
-        return;
-      }
-      const dataset = await resolveDataset(targetId);
-      if (!dataset) {
-        setError(`未找到数据集 ${targetId}`);
-        return;
-      }
-      setFocusTrainingTaskId(taskId);
-      await loadDataset(dataset, "training");
-    });
+  const resolveDataset = async (id: string) => {
+    return datasets.find((item) => item.id === id) ?? (await refreshDatasets()).find((item) => item.id === id);
   };
 
-  const openAgentModel = async (datasetId: string | undefined, modelId: string) => {
-    await run(async () => {
-      let targetId = datasetId;
-      if (!targetId) {
-        const models = await api.listModels(undefined, true);
-        targetId = models.items.find((item) => item.id === modelId)?.dataset_id || undefined;
-      }
-      if (!targetId) {
-        setError(`未找到模型 ${modelId} 所属数据集`);
-        return;
-      }
-      const dataset = await resolveDataset(targetId);
-      if (!dataset) {
-        setError(`未找到数据集 ${targetId}`);
-        return;
-      }
-      setFocusModelId(modelId);
-      await loadDataset(dataset, "models");
-    });
+  const openAgentDataset = (id: string) => void run(async (isCurrent) => {
+    const dataset = await resolveDataset(id);
+    if (!isCurrent()) return;
+    if (!dataset) throw new Error(`未找到数据集 ${id}`);
+    navigate({ view: "workspace", datasetId: dataset.id });
+  });
+
+  const openAgentTrainingTask = (id: string | undefined, taskId: string) => void run(async (isCurrent) => {
+    const targetId = id ?? (await api.listTrainingTasks()).items.find((item) => item.id === taskId)?.dataset_id;
+    if (!isCurrent()) return;
+    if (!targetId) throw new Error(`未找到训练任务 ${taskId} 所属数据集`);
+    const dataset = await resolveDataset(targetId);
+    if (!isCurrent()) return;
+    if (!dataset) throw new Error(`未找到数据集 ${targetId}`);
+    setFocusTrainingTaskId(taskId);
+    navigate({ view: "training", datasetId: dataset.id });
+  });
+
+  const openAgentModel = (id: string | undefined, modelId: string) => void run(async (isCurrent) => {
+    const targetId = id ?? (await api.listModels(undefined, true)).items.find((item) => item.id === modelId)?.dataset_id;
+    if (!isCurrent()) return;
+    if (!targetId) throw new Error(`未找到模型 ${modelId} 所属数据集`);
+    const dataset = await resolveDataset(targetId);
+    if (!isCurrent()) return;
+    if (!dataset) throw new Error(`未找到数据集 ${targetId}`);
+    setFocusModelId(modelId);
+    navigate({ view: "models", datasetId: dataset.id });
+  });
+
+  const openAgent = (focus: AgentPageContext) => {
+    navigate({ view: "agent", datasetId: focus.dataset?.id ?? displayedDataset?.id, agentContext: focus });
   };
 
+  const datasetPage = canUseFirstDataset || view === "annotation";
+  const missingDataset = !loadingDatasets && Boolean(datasetId) && !selected;
+  const waitingForList = atDatasetHome && !datasets.length && (loadingDatasets || Boolean(datasetError));
   return (
-    <StarterShell active={activeSection} datasetName={selected?.name} onNavigate={navigate} locale={locale}>
-      {error && <div className="toast error">{error}</div>}
+    <StarterShell active={activeSection} datasetName={displayedDataset?.name} onNavigate={navigateMenu} locale={locale}>
+      {(error || (atDatasetHome && datasets.length > 0 && datasetError)) && <div className="toast error">{error || datasetError}</div>}
       {notice && <div className="toast success">{notice}</div>}
       {leaveDialog}
-      {view === "annotation" && displayedDataset && selectedImage ? (
-        <AnnotationView
+      {(datasetPage && !displayedDataset) || waitingForList ? (
+        <main className="dataset-home-page">
+          <div className="dataset-empty" role={datasetError || missingDataset ? "alert" : "status"}>
+            {datasetError || (loadingDatasets ? "正在加载数据集…" : missingDataset ? "未找到链接指定的数据集。" : "请先创建或选择一个数据集。")}
+          </div>
+          {datasetError && <button type="button" className="button" onClick={() => void refreshDatasets().catch(() => undefined)}>重新加载数据集</button>}
+          {!loadingDatasets && !atDatasetHome && <button type="button" className="button" onClick={() => navigate({ view: "workspace" })}>返回数据集</button>}
+        </main>
+      ) : view === "annotation" && displayedDataset ? (
+        <AnnotationWorkspace
+          key={displayedDataset.id}
           dataset={displayedDataset}
-          image={selectedImage}
-          images={images}
-          onImageSelect={(image) => void openImage(image)}
-          classes={classes}
-          annotations={annotations}
-          activeClassId={activeClassId}
-          onClassChange={setActiveClassId}
-          onBack={() => requestLeave(() => { setAnnotationDirty(false); setView("workspace"); })}
-          onPrevious={() => { const index = images.findIndex((item) => item.id === selectedImage.id); if (index > 0) void openImage(images[index - 1]); }}
-          onNext={() => { const index = images.findIndex((item) => item.id === selectedImage.id); if (index >= 0 && index < images.length - 1) void openImage(images[index + 1]); }}
-          hasPrevious={images.findIndex((item) => item.id === selectedImage.id) > 0}
-          hasNext={images.findIndex((item) => item.id === selectedImage.id) < images.length - 1}
+          imageId={route.imageId}
+          onImageChange={(imageId) => {
+            if (current.current === route) navigate({ ...route, imageId }, true);
+          }}
+          onBack={() => navigate({ view: "workspace", datasetId })}
           onDirtyChange={setAnnotationDirty}
-          onSave={saveAnnotations}
-          onCreateClass={createDatasetClass}
-          onSam={async (box) => {
-            setBusy(true);
-            setError("");
-            try { return await api.samPredict({ image_id: selectedImage.id, class_id: activeClassId, prompt_type: "box", box }); }
-            catch (reason) { setError(errorMessage(reason)); throw reason; }
-            finally { setBusy(false); }
+          leavePending={Boolean(leaveDialog)}
+          onProgressChanged={() => {
+            if (current.current.view === "workspace") void refreshDatasets().catch(() => undefined);
           }}
-          onSamPoints={async (points) => {
-            setBusy(true);
-            setError("");
-            try { return await api.samPredict({ image_id: selectedImage.id, class_id: activeClassId, prompt_type: "point", points: points.map(([x, y]) => ({ x, y, label: 1 })) }); }
-            catch (reason) { setError(errorMessage(reason)); throw reason; }
-            finally { setBusy(false); }
-          }}
-          busy={busy}
+          onClassCreated={() => void refreshDatasets().catch(() => undefined)}
           samCapabilities={samCapabilities}
         />
       ) : view === "training" && displayedDataset ? (
         <TrainingView
           datasets={datasets}
           dataset={displayedDataset}
-          onDatasetChange={(dataset) => void loadDataset(dataset, "training")}
-          onOpenModels={() => setView("models")}
-          onAskAgent={(task) => { setAgentFocus({ dataset: { id: task.dataset_id, name: datasets.find((d) => d.id === task.dataset_id)?.name ?? task.dataset_id }, trainingTask: { id: task.id, name: task.name } }); setView("agent"); }}
+          onDatasetChange={(dataset) => navigate({ view, datasetId: dataset.id })}
+          onOpenModels={() => navigate({ view: "models", datasetId: displayedDataset.id })}
+          onAskAgent={(task) => openAgent({
+            dataset: { id: task.dataset_id, name: datasets.find((d) => d.id === task.dataset_id)?.name ?? task.dataset_id },
+            trainingTask: { id: task.id, name: task.name },
+          })}
           focusTaskId={focusTrainingTaskId}
           onFocusTaskConsumed={() => setFocusTrainingTaskId(undefined)}
         />
       ) : view === "models" && displayedDataset ? (
         <ModelsView
+          key={displayedDataset.id}
           dataset={displayedDataset}
           focusModelId={focusModelId}
           onFocusModelConsumed={() => setFocusModelId(undefined)}
-          onAskAgent={(model) => { setAgentFocus({ ...(model.dataset_id ? { dataset: { id: model.dataset_id, name: datasets.find((d) => d.id === model.dataset_id)?.name ?? model.dataset_id } } : {}), model: { id: model.id, name: model.name } }); setView("agent"); }}
+          onAskAgent={(model) => openAgent({
+            dataset: model.dataset_id ? { id: model.dataset_id, name: datasets.find((d) => d.id === model.dataset_id)?.name ?? model.dataset_id } : undefined,
+            model: { id: model.id, name: model.name },
+          })}
         />
-      ) : view === "settings-llm" || view === "settings-sam" || view === "settings-language" ? (
+      ) : isSettings(view) ? (
         <SettingsView
           tab={view === "settings-llm" ? "llm" : view === "settings-sam" ? "sam" : "language"}
           locale={locale}
           onLocaleChange={setLocale}
-          onTabChange={(tab) =>
-            setView(tab === "llm" ? "settings-llm" : tab === "sam" ? "settings-sam" : "settings-language")
-          }
+          onTabChange={(tab) => navigate({ view: `settings-${tab}`, datasetId })}
           onSamSettingsChange={() => {
             api.getSystemInfo().then((info) => setSamCapabilities(info.sam)).catch(() => undefined);
           }}
@@ -307,56 +243,205 @@ export default function App() {
       ) : view === "agent" ? (
         <AgentView
           locale={locale}
-          context={agentFocus}
-          onOpenDataset={(datasetId) => void openAgentDataset(datasetId)}
-          onOpenTrainingTask={(datasetId, taskId) => void openAgentTrainingTask(datasetId, taskId)}
-          onOpenModel={(datasetId, modelId) => void openAgentModel(datasetId, modelId)}
+          context={route.agentContext}
+          onOpenDataset={openAgentDataset}
+          onOpenTrainingTask={openAgentTrainingTask}
+          onOpenModel={openAgentModel}
         />
       ) : (
         <DatasetHome
           datasets={datasets}
-          busy={busy}
-          onCreate={(name, taskType) => run(async () => { const dataset = await api.createDataset(name, taskType); await refreshDatasets(); await loadDataset(dataset); setNotice("数据集已创建"); })}
-          onImport={(file, name, taskType, format) => run(async () => { const result = format === "coco" ? await api.importCoco(file, name, taskType) : await api.importYolo(file, name, taskType); await refreshDatasets(); await loadDataset(result.dataset); setNotice(`已导入 ${result.imported_images} 张图片和 ${result.imported_annotations} 个标注`); })}
-          onValidate={(dataset) => runResult(() => api.validateDataset(dataset.id))}
-          onQuality={(dataset) => runResult(() => api.qualityReport(dataset.id))}
-          onAskAgent={(dataset) => { setAgentFocus({ dataset: { id: dataset.id, name: dataset.name } }); setView("agent"); }}
-          agentLabel={locale === "zh" ? "询问助手" : "Ask assistant"}
-          onAutoAnnotationComplete={() => void refreshDatasets()}
-          onVideoImportComplete={(task) => run(async () => {
+          busy={pendingActions > 0}
+          onCreate={(name, taskType) => void run(async (isCurrent) => {
+            const dataset = await api.createDataset(name, taskType);
             await refreshDatasets();
-            const dataset = task.dataset_id ? (await api.listDatasets()).find((item) => item.id === task.dataset_id) : undefined;
-            if (dataset) await loadDataset(dataset);
-            setNotice(`已从视频导入 ${task.generated_images} 张图片`);
+            if (!isCurrent()) return;
+            navigate({ view: "workspace", datasetId: dataset.id }, true);
+            setNotice("数据集已创建");
           })}
-          onContinueAnnotation={(dataset) => void continueAnnotation(dataset)}
-          onUpload={(dataset, files, split) => run(async () => {
+          onImport={(file, name, taskType, format) => void run(async (isCurrent) => {
+            const result = format === "coco" ? await api.importCoco(file, name, taskType) : await api.importYolo(file, name, taskType);
+            await refreshDatasets();
+            if (!isCurrent()) return;
+            navigate({ view: "workspace", datasetId: result.dataset.id }, true);
+            setNotice(`已导入 ${result.imported_images} 张图片和 ${result.imported_annotations} 个标注`);
+          })}
+          onValidate={(dataset) => run(() => api.validateDataset(dataset.id))}
+          onQuality={(dataset) => run(() => api.qualityReport(dataset.id))}
+          onAskAgent={(dataset) => openAgent({ dataset: { id: dataset.id, name: dataset.name } })}
+          agentLabel={locale === "zh" ? "询问助手" : "Ask assistant"}
+          onAutoAnnotationComplete={() => void run(() => refreshDatasets())}
+          onVideoImportComplete={async (task) => {
+            await run(async (isCurrent) => {
+              const items = await refreshDatasets();
+              if (!isCurrent()) return;
+              const dataset = items.find((item) => item.id === task.dataset_id);
+              if (dataset) navigate({ view: "workspace", datasetId: dataset.id }, true);
+              setNotice(`已从视频导入 ${task.generated_images} 张图片`);
+            });
+          }}
+          onContinueAnnotation={(dataset) => navigate({ view: "annotation", datasetId: dataset.id })}
+          onUpload={(dataset, files, split) => void run(async (isCurrent) => {
             const result = await api.uploadImages(dataset.id, files, split);
             await refreshDatasets();
-            if (selected?.id === dataset.id) {
-              const nextImages = await api.listImages(dataset.id);
-              setImages(nextImages.items);
-            }
-            setNotice(`已添加 ${result.imported} 张图片到 ${split}`);
+            if (isCurrent()) setNotice(`已添加 ${result.imported} 张图片到 ${split}`);
           })}
-          onTrain={(dataset) => void run(() => loadDataset(dataset, "training"))}
-          onDuplicates={(dataset) => runResult(() => api.duplicateReport(dataset.id))}
-          onDelete={(dataset) => run(async () => {
+          onTrain={(dataset) => navigate({ view: "training", datasetId: dataset.id })}
+          onDuplicates={(dataset) => run(() => api.duplicateReport(dataset.id))}
+          onDelete={(dataset) => void run(async (isCurrent) => {
             await api.deleteDataset(dataset.id);
+            ++datasetRequest.current;
             setDatasets((items) => items.filter((item) => item.id !== dataset.id));
-            if (selected?.id === dataset.id) {
-              setSelected(undefined);
-              setClasses([]);
-              setImages([]);
-              setSelectedImage(undefined);
-              setAnnotations([]);
-              setActiveClassId("");
-            }
+            if (!isCurrent()) return;
+            if (datasetId === dataset.id) navigate({ view: "workspace" }, true);
             setNotice(`数据集“${dataset.name}”已删除`);
           })}
         />
       )}
     </StarterShell>
+  );
+}
+
+function AnnotationWorkspace({ dataset, imageId, onImageChange, onBack, onDirtyChange, onClassCreated, onProgressChanged, leavePending, samCapabilities }: {
+  dataset: Dataset;
+  imageId?: string;
+  onImageChange: (imageId: string) => void;
+  onBack: () => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onClassCreated: () => void;
+  onProgressChanged: () => void;
+  leavePending: boolean;
+  samCapabilities?: SamCapabilities;
+}) {
+  const [catalog, setCatalog] = useState<{ classes: ClassLabel[]; images: ImageItem[] }>();
+  const [loaded, setLoaded] = useState<{ imageId: string; annotations: Annotation[] }>();
+  const [activeClassId, setActiveClassId] = useState("");
+  const [imageSplitFilter, setImageSplitFilter] = useState<SplitName | "">("");
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const images = catalog?.images ?? [];
+  const index = imageId
+    ? images.findIndex((item) => item.id === imageId)
+    : Math.max(0, images.findIndex((item) => item.status === "unannotated"));
+  const image = images[index];
+  const targetId = image?.id;
+  const missingImage = Boolean(catalog && imageId && !image);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    void Promise.all([api.listClasses(dataset.id, signal), api.listImages(dataset.id, signal)])
+      .then(([classes, page]) => {
+        if (signal.aborted) return;
+        setCatalog({ classes, images: page.items });
+        setActiveClassId(classes[0]?.id ?? "");
+      })
+      .catch((reason: unknown) => { if (!signal.aborted) setLoadError(errorMessage(reason)); });
+    return () => controller.abort();
+  }, [dataset.id]);
+
+  useEffect(() => {
+    if (targetId && !imageId) onImageChange(targetId);
+  }, [targetId, imageId, onImageChange]);
+
+  useEffect(() => {
+    if (!targetId) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setLoadError("");
+    setError("");
+    setNotice("");
+    api.getAnnotations(dataset.id, targetId, signal).then((annotations) => {
+      if (!signal.aborted) setLoaded({ imageId: targetId, annotations });
+    }).catch((reason: unknown) => { if (!signal.aborted) setLoadError(errorMessage(reason)); });
+    return () => controller.abort();
+  }, [dataset.id, targetId]);
+
+  if (!catalog || !image || !loaded || loaded.imageId !== image.id) {
+    const emptyMessage = missingImage ? "未在此数据集中找到链接指定的图片。" : "该数据集还没有图片可标注。";
+    return <main className="dataset-home-page">
+      <button type="button" className="button" onClick={onBack}>← 返回数据集</button>
+      <div className="dataset-empty" role={loadError || missingImage ? "alert" : "status"}>
+        {loadError || (catalog && !image ? emptyMessage : "正在加载标注…")}
+      </div>
+    </main>;
+  }
+
+  const selectImage = (item: ImageItem | undefined) => {
+    if (item && !busy && !leavePending) onImageChange(item.id);
+  };
+  const run = async <T,>(action: () => Promise<T>): Promise<T> => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      return await action();
+    } catch (reason) {
+      setError(errorMessage(reason));
+      throw reason;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      {error && <div className="toast error">{error}</div>}
+      {notice && <div className="toast success">{notice}</div>}
+      <AnnotationView
+        key={image.id}
+        dataset={dataset}
+        image={image}
+        images={catalog.images}
+        imageSplitFilter={imageSplitFilter}
+        onImageSplitFilterChange={setImageSplitFilter}
+        onImageSelect={selectImage}
+        classes={catalog.classes}
+        annotations={loaded.annotations}
+        activeClassId={activeClassId}
+        onClassChange={setActiveClassId}
+        onBack={onBack}
+        onPrevious={() => selectImage(catalog.images[index - 1])}
+        onNext={() => selectImage(catalog.images[index + 1])}
+        hasPrevious={index > 0}
+        hasNext={index >= 0 && index < catalog.images.length - 1}
+        onDirtyChange={onDirtyChange}
+        onSave={(drafts) => run(async () => {
+          const saved = await api.replaceAnnotations(dataset.id, image.id, drafts.map(stripDraftId));
+          setLoaded((current) => current?.imageId === image.id ? { imageId: image.id, annotations: saved } : current);
+          setCatalog((current) => current && {
+            ...current,
+            images: current.images.map((item) =>
+              item.id === image.id ? { ...item, status: saved.length ? "annotated" : "unannotated" } : item
+            ),
+          });
+          if (Boolean(loaded.annotations.length) !== Boolean(saved.length)) onProgressChanged();
+          setNotice("本次提交的标注已保存");
+        })}
+        onCreateClass={(name, color) => run(async () => {
+          const created = await api.createClass(dataset.id, name, color);
+          setCatalog((current) => current && {
+            ...current,
+            classes: [...current.classes, created].sort((left, right) => left.class_index - right.class_index),
+          });
+          setActiveClassId(created.id);
+          onClassCreated();
+          setNotice(`已新增类别“${created.name}”`);
+          return created;
+        })}
+        onSam={(box) => run(() => api.samPredict({ image_id: image.id, class_id: activeClassId, prompt_type: "box", box }))}
+        onSamPoints={(points) => run(() => api.samPredict({
+          image_id: image.id,
+          class_id: activeClassId,
+          prompt_type: "point",
+          points: points.map(([x, y]) => ({ x, y, label: 1 })),
+        }))}
+        busy={busy || leavePending}
+        samCapabilities={samCapabilities}
+      />
+    </>
   );
 }
 
@@ -528,19 +613,47 @@ const IMAGE_SPLIT_FILTERS: Array<{ value: SplitName | ""; label: string }> = [
   { value: "test", label: "test" },
 ];
 
-export function AnnotationView(props: { dataset: Dataset; image: ImageItem; images?: ImageItem[]; onImageSelect?: (image: ImageItem) => void; classes: ClassLabel[]; annotations: Annotation[]; activeClassId: string; onClassChange: (id: string) => void; onBack: () => void; onPrevious?: () => void; onNext?: () => void; hasPrevious?: boolean; hasNext?: boolean; onSave: (drafts: AnnotationDraft[]) => void; onDirtyChange?: (dirty: boolean) => void; onCreateClass?: (name: string, color: string) => Promise<ClassLabel | undefined>; onSam: (box: BBox) => Promise<SamPrediction>; onSamPoints: (points: [number, number][]) => Promise<SamPrediction>; busy: boolean; samCapabilities?: SamCapabilities }) {
-  const toDraft = (item: Annotation): AnnotationDraft => ({ id: item.id, class_id: item.class_id, type: item.type, bbox: item.bbox ?? undefined, polygon: item.polygon ?? undefined, obb: item.obb ?? undefined, source: item.source });
-  const [drafts, setDrafts] = useState<AnnotationDraft[]>(props.annotations.map(toDraft));
+interface AnnotationViewProps {
+  dataset: Dataset;
+  image: ImageItem;
+  images?: ImageItem[];
+  imageSplitFilter?: SplitName | "";
+  onImageSplitFilterChange?: (split: SplitName | "") => void;
+  onImageSelect?: (image: ImageItem) => void;
+  classes: ClassLabel[];
+  annotations: Annotation[];
+  activeClassId: string;
+  onClassChange: (id: string) => void;
+  onBack: () => void;
+  onPrevious?: () => void;
+  onNext?: () => void;
+  hasPrevious?: boolean;
+  hasNext?: boolean;
+  onSave: (drafts: AnnotationDraft[]) => void | Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
+  onCreateClass?: (name: string, color: string) => Promise<ClassLabel | undefined>;
+  onSam: (box: BBox) => Promise<SamPrediction>;
+  onSamPoints: (points: [number, number][]) => Promise<SamPrediction>;
+  busy: boolean;
+  samCapabilities?: SamCapabilities;
+}
+
+export function AnnotationView(props: AnnotationViewProps) {
+  const savedDrafts = useMemo(() => props.annotations.map(toAnnotationDraft), [props.annotations]);
+  const [edits, setEdits] = useState<AnnotationDraft[]>();
+  const [saving, setSaving] = useState(false);
+  const drafts = edits ?? savedDrafts;
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
   const [newClassName, setNewClassName] = useState("");
   const [newClassColor, setNewClassColor] = useState(CLASS_COLORS[0]);
   const [showClassForm, setShowClassForm] = useState(props.classes.length === 0);
   const [classError, setClassError] = useState("");
   const [imagePage, setImagePage] = useState(0);
-  const [imageSplitFilter, setImageSplitFilter] = useState<SplitName | "">("");
-  useEffect(() => setDrafts(props.annotations.map(toDraft)), [props.annotations, props.image.id]);
-  const isDirty = JSON.stringify(drafts.map(stripDraftId)) !== JSON.stringify(props.annotations.map(toDraft).map(stripDraftId));
-  useEffect(() => props.onDirtyChange?.(isDirty), [isDirty, props.onDirtyChange]);
+  const [localFilter, setLocalFilter] = useState<SplitName | "">("");
+  const imageSplitFilter = props.imageSplitFilter ?? localFilter;
+  const setImageSplitFilter = props.onImageSplitFilterChange ?? setLocalFilter;
+  const isDirty = edits !== undefined && (saving || JSON.stringify(edits.map(stripDraftId)) !== JSON.stringify(savedDrafts.map(stripDraftId)));
+  useLayoutEffect(() => props.onDirtyChange?.(isDirty), [isDirty, props.onDirtyChange]);
   const selectedClass = props.classes.find((item) => item.id === props.activeClassId);
   const activeClassId = selectedClass?.id ?? props.classes[0]?.id ?? "";
   useEffect(() => {
@@ -562,27 +675,30 @@ export function AnnotationView(props: { dataset: Dataset; image: ImageItem; imag
     const imageIndex = filteredImages.findIndex((item) => item.id === props.image.id);
     if (imageIndex >= 0) setImagePage(Math.min(Math.floor(imageIndex / ANNOTATION_IMAGE_PAGE_SIZE), imagePageCount - 1));
   }, [props.image.id, props.images, imageSplitFilter, imagePageCount]);
-  const requestSam = async (box: BBox) => {
+  const addSamSuggestion = async (prediction: Promise<SamPrediction>) => {
     try {
-      const suggestion = await props.onSam(box);
-      setDrafts((items) => [...items, { id: newDraftId(), class_id: suggestion.class_id, type: "polygon", polygon: suggestion.polygon, source: suggestion.backend_used === "ultralytics_sam" ? "sam" : "manual" }]);
+      const suggestion = await prediction;
+      setEdits((items) => [...(items ?? savedDrafts), { id: newDraftId(), class_id: suggestion.class_id, type: "polygon", polygon: suggestion.polygon, source: suggestion.backend_used === "ultralytics_sam" ? "sam" : "manual" }]);
     } catch {
       // The page-level request handler has already surfaced the error.
     }
   };
-  const requestSamPoints = async (points: [number, number][]) => {
-    try {
-      const suggestion = await props.onSamPoints(points);
-      setDrafts((items) => [...items, { id: newDraftId(), class_id: suggestion.class_id, type: "polygon", polygon: suggestion.polygon, source: suggestion.backend_used === "ultralytics_sam" ? "sam" : "manual" }]);
-    } catch {
-      // The page-level request handler has already surfaced the error.
-    }
+  const requestSam = (box: BBox) => addSamSuggestion(props.onSam(box));
+  const requestSamPoints = (points: [number, number][]) => addSamSuggestion(props.onSamPoints(points));
+  const saveDrafts = () => {
+    const saved = props.onSave(drafts);
+    if (!saved) return;
+    setSaving(true);
+    // Clear only the edits that the server acknowledged. The user can keep
+    // editing this image while the request is in flight.
+    void saved.then(() => setEdits((current) => current === edits ? undefined : current), () => undefined)
+      .finally(() => setSaving(false));
   };
   const annotated = drafts.map((draft, index) => { const classItem = props.classes.find((item) => item.id === draft.class_id); return { ...draft, id: draft.id ?? `draft-${index}`, image_id: props.image.id, dataset_id: props.dataset.id, class_index: classItem?.class_index ?? 0, label: classItem?.name ?? "未选择类别", color: classItem?.color ?? "#f97316", created_at: "", updated_at: "" }; }) as Annotation[];
-  const chooseClass = (classId: string) => setDrafts([{ class_id: classId, type: "classify", source: "manual" }]);
-  const changeDraftClass = (index: number, classId: string) => setDrafts((items) => items.map((item, itemIndex) => itemIndex === index ? { ...item, class_id: classId } : item));
+  const chooseClass = (classId: string) => setEdits([{ class_id: classId, type: "classify", source: "manual" }]);
+  const changeDraftClass = (index: number, classId: string) => setEdits((items) => (items ?? savedDrafts).map((item, itemIndex) => itemIndex === index ? { ...item, class_id: classId } : item));
   const deleteAnnotation = (id: string) => {
-    setDrafts((items) => items.filter((item, index) => draftId(item, index) !== id));
+    setEdits((items) => (items ?? savedDrafts).filter((item, index) => draftId(item, index) !== id));
     setSelectedAnnotationId(null);
   };
   const addClass = async (event: FormEvent<HTMLFormElement>) => {
@@ -605,10 +721,29 @@ export function AnnotationView(props: { dataset: Dataset; image: ImageItem; imag
   useEffect(() => {
     if (selectedAnnotationId && !annotated.some((item) => item.id === selectedAnnotationId)) setSelectedAnnotationId(null);
   }, [annotated, selectedAnnotationId]);
-  useEffect(() => { const onKey = (event: KeyboardEvent) => { if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return; if ((event.key === "Delete" || event.key === "Backspace") && selectedAnnotationId) { event.preventDefault(); deleteAnnotation(selectedAnnotationId); return; } if (event.key === "Escape") { setSelectedAnnotationId(null); return; } if (event.key === "ArrowLeft" && props.hasPrevious && !props.busy) props.onPrevious?.(); if (event.key === "ArrowRight" && props.hasNext && !props.busy) props.onNext?.(); if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { event.preventDefault(); props.onSave(drafts); } }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [drafts, props, selectedAnnotationId]);
-  return <main className="annotation-layout"><div className="annotation-head"><button className="button" onClick={props.onBack}>← 返回数据集</button><div><span className="eyebrow">{props.dataset.name} / {props.dataset.task_type}</span><h1>{props.image.file_name}</h1><p className="muted">←/→ 切换图片 · ⌘/Ctrl+S 保存 <span className={`annotation-save-state${isDirty ? " dirty" : ""}`} role="status">· {isDirty ? "未保存修改" : "已保存"}</span></p></div><div className="annotation-navigation" aria-label="图片导航">{props.onPrevious && <button className="button" disabled={props.busy || !props.hasPrevious} title="上一张（←）" onClick={props.onPrevious}>← 上一张</button>}{props.onNext && <button className="button" disabled={props.busy || !props.hasNext} title="下一张（→）" onClick={props.onNext}>下一张 →</button>}</div><div className="annotation-actions"><select aria-label="当前类别" value={activeClassId} disabled={!props.classes.length} onChange={(event) => props.onClassChange(event.target.value)}>{!props.classes.length && <option value="">请先新增类别</option>}{props.classes.map((item) => <option key={item.id} value={item.id}>{item.class_index}: {item.name}</option>)}</select><button className="button primary" disabled={props.busy || !activeClassId} onClick={() => props.onSave(drafts)}>保存标注</button></div></div><div className="annotation-body">
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (!props.busy) saveDrafts();
+        return;
+      }
+      if (props.busy) return;
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedAnnotationId) {
+        event.preventDefault();
+        deleteAnnotation(selectedAnnotationId);
+      }
+      if (event.key === "Escape") setSelectedAnnotationId(null);
+      if (event.key === "ArrowLeft" && props.hasPrevious) props.onPrevious?.();
+      if (event.key === "ArrowRight" && props.hasNext) props.onNext?.();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drafts, props, selectedAnnotationId]);
+  return <main className="annotation-layout"><div className="annotation-head"><button className="button" onClick={props.onBack}>← 返回数据集</button><div><span className="eyebrow">{props.dataset.name} / {props.dataset.task_type}</span><h1>{props.image.file_name}</h1><p className="muted">←/→ 切换图片 · ⌘/Ctrl+S 保存 <span className={`annotation-save-state${isDirty ? " dirty" : ""}`} role="status">· {isDirty ? "未保存修改" : "已保存"}</span></p></div><div className="annotation-navigation" aria-label="图片导航">{props.onPrevious && <button className="button" disabled={props.busy || !props.hasPrevious} title="上一张（←）" onClick={props.onPrevious}>← 上一张</button>}{props.onNext && <button className="button" disabled={props.busy || !props.hasNext} title="下一张（→）" onClick={props.onNext}>下一张 →</button>}</div><div className="annotation-actions"><select aria-label="当前类别" value={activeClassId} disabled={!props.classes.length} onChange={(event) => props.onClassChange(event.target.value)}>{!props.classes.length && <option value="">请先新增类别</option>}{props.classes.map((item) => <option key={item.id} value={item.id}>{item.class_index}: {item.name}</option>)}</select><button className="button primary" disabled={props.busy || !activeClassId} onClick={saveDrafts}>保存标注</button></div></div><div className="annotation-body">
     {props.images && props.images.length > 0 && <aside className="annotation-image-sidebar panel"><div className="annotation-list-heading"><span className="eyebrow">DATASET IMAGES</span><strong>{imageCount} 张图片</strong></div><div className="annotation-image-split-tabs" role="tablist" aria-label="按数据集 split 筛选图片">{IMAGE_SPLIT_FILTERS.map((filter) => <button key={filter.value || "all"} type="button" role="tab" aria-selected={imageSplitFilter === filter.value} className={imageSplitFilter === filter.value ? "active" : ""} onClick={() => setImageSplitFilter(filter.value)}>{filter.label}</button>)}</div><div className="annotation-image-list">{filteredImages.slice(imagePage * ANNOTATION_IMAGE_PAGE_SIZE, (imagePage + 1) * ANNOTATION_IMAGE_PAGE_SIZE).map((item, index) => { const absoluteIndex = imagePage * ANNOTATION_IMAGE_PAGE_SIZE + index; return <button key={item.id} className={item.id === props.image.id ? "annotation-image-item active" : "annotation-image-item"} aria-label={`选择图片 ${item.file_name}`} onClick={() => props.onImageSelect?.(item)}><img src={apiUrl(item.file_url)} alt="" /><span className="annotation-image-copy"><strong>{String(absoluteIndex + 1).padStart(2, "0")} · {item.file_name}</strong><small className={item.status === "annotated" ? "annotated" : "unannotated"}>{item.split} · {item.status === "annotated" ? "已标注" : "未标注"}</small></span></button>; })}{!filteredImages.length && <p className="annotation-empty-state">当前 split 没有图片。</p>}</div>{imagePageCount > 1 && <div className="annotation-image-pagination"><button className="button" disabled={imagePage === 0} onClick={() => setImagePage((page) => Math.max(0, page - 1))}>上一页</button><span>第 {imagePage + 1} / {imagePageCount} 页</span><button className="button" disabled={imagePage >= imagePageCount - 1} onClick={() => setImagePage((page) => Math.min(imagePageCount - 1, page + 1))}>下一页</button></div>}</aside>}
-    <div className="annotation-canvas-column">{props.dataset.task_type === "classify" ? <section className="canvas-card classification-card"><span className="eyebrow">IMAGE CLASSIFICATION</span><h2>选择这张图片的唯一类别</h2><p className="hint">分类数据集每张图片只能保存一个类别，训练时会按 train/类别名/图片 导出。</p>{props.classes.length ? <div className="class-strip">{props.classes.map((item) => <button key={item.id} className={drafts[0]?.class_id === item.id ? "class-chip active" : "class-chip"} onClick={() => chooseClass(item.id)}><i style={{ background: item.color }} />{item.class_index}: {item.name}</button>)}</div> : <p className="annotation-empty-state">还没有类别，请在右侧“类别”面板中新增一个类别。</p>}</section> : <AnnotationCanvas image={props.image} classes={props.classes} annotations={annotated} activeClassId={activeClassId} selectedAnnotationId={selectedAnnotationId} onSelectAnnotation={setSelectedAnnotationId} taskType={props.dataset.task_type} onChange={setDrafts} onSamBox={props.dataset.task_type === "segment" && activeClassId ? requestSam : undefined} onSamPoints={props.dataset.task_type === "segment" && activeClassId ? requestSamPoints : undefined} samBusy={props.busy} samCapabilities={props.samCapabilities} />}</div>
+    <div className="annotation-canvas-column">{props.dataset.task_type === "classify" ? <section className="canvas-card classification-card"><span className="eyebrow">IMAGE CLASSIFICATION</span><h2>选择这张图片的唯一类别</h2><p className="hint">分类数据集每张图片只能保存一个类别，训练时会按 train/类别名/图片 导出。</p>{props.classes.length ? <div className="class-strip">{props.classes.map((item) => <button key={item.id} className={drafts[0]?.class_id === item.id ? "class-chip active" : "class-chip"} onClick={() => chooseClass(item.id)}><i style={{ background: item.color }} />{item.class_index}: {item.name}</button>)}</div> : <p className="annotation-empty-state">还没有类别，请在右侧“类别”面板中新增一个类别。</p>}</section> : <AnnotationCanvas image={props.image} classes={props.classes} annotations={annotated} activeClassId={activeClassId} selectedAnnotationId={selectedAnnotationId} onSelectAnnotation={setSelectedAnnotationId} taskType={props.dataset.task_type} onChange={setEdits} onSamBox={props.dataset.task_type === "segment" && activeClassId ? requestSam : undefined} onSamPoints={props.dataset.task_type === "segment" && activeClassId ? requestSamPoints : undefined} samBusy={props.busy} samCapabilities={props.samCapabilities} />}</div>
     <aside className="annotation-sidebar panel"><section className="annotation-class-manager"><div className="annotation-sidebar-heading"><div><span className="eyebrow">LABEL CLASSES</span><h2>{props.classes.length} 个类别</h2></div><button type="button" className="button" disabled={props.busy || !props.onCreateClass} onClick={() => setShowClassForm((value) => !value)}>{showClassForm ? "收起" : "+ 新增类别"}</button></div>{showClassForm && <form className="annotation-class-form" onSubmit={(event) => void addClass(event)}><label><span>类别名称</span><input autoFocus value={newClassName} placeholder="例如：person" onChange={(event) => setNewClassName(event.target.value)} /></label><div className="annotation-class-form-row"><label><span>颜色</span><input aria-label="类别颜色" type="color" value={newClassColor} onChange={(event) => setNewClassColor(event.target.value)} /></label><button className="button primary" type="submit" disabled={props.busy || !newClassName.trim()}>添加</button></div>{classError && <small className="annotation-form-error">{classError}</small>}</form>}<div className="annotation-class-list">{props.classes.map((item) => <button type="button" key={item.id} className={`annotation-class-item${item.id === activeClassId ? " active" : ""}`} onClick={() => props.onClassChange(item.id)}><i style={{ background: item.color }} /><span><strong>{item.class_index}. {item.name}</strong><small>{item.id === activeClassId ? "当前绘制类别" : "点击切换"}</small></span></button>)}{!props.classes.length && <p className="muted">先新增一个类别，标注对象就不会再显示为“未选择类别”。</p>}</div></section><section className="annotation-shape-list"><div className="annotation-sidebar-heading"><div><span className="eyebrow">SAVED SHAPES</span><h2>{drafts.length} 个标注</h2></div></div>{drafts.map((draft, index) => { const id = draftId(draft, index); return <div className={`shape-row${id === selectedAnnotationId ? " active" : ""}`} key={id} role="button" tabIndex={0} onClick={() => setSelectedAnnotationId(id)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedAnnotationId(id); } }}><span className="shape-index">{index + 1}</span><div><select className="shape-class-select" aria-label={`标注 ${index + 1} 类别`} value={draft.class_id} disabled={!props.classes.length} onClick={(event) => event.stopPropagation()} onChange={(event) => changeDraftClass(index, event.target.value)}>{!props.classes.length && <option value="">未选择类别</option>}{props.classes.map((item) => <option key={item.id} value={item.id}>{item.class_index}: {item.name}</option>)}</select><small>{annotationLabel(draft.type)}</small></div><button type="button" className="annotation-delete-button" aria-label={`删除标注 ${index + 1}`} title="删除此标注" onClick={(event) => { event.stopPropagation(); deleteAnnotation(id); }} onKeyDown={(event) => event.stopPropagation()}><TrashIcon /></button></div>; })}{!drafts.length && <p className="muted">{props.dataset.task_type === "classify" ? "请选择一个类别。" : "在图片上拖拽或点击创建标注。"}</p>}</section></aside></div></main>;
 }
 
@@ -618,4 +753,7 @@ function taskDescription(taskType: TaskType): string { return ({ detect: "目标
 function draftId(draft: AnnotationDraft, index: number): string { return draft.id ?? `draft-${index}`; }
 function stripDraftId(draft: AnnotationDraft): Omit<AnnotationDraft, "id"> { const { id: _id, ...payload } = draft; return payload; }
 function newDraftId(): string { return `draft-${Date.now()}-${Math.random().toString(16).slice(2)}`; }
+function toAnnotationDraft(item: Annotation): AnnotationDraft {
+  return { id: item.id, class_id: item.class_id, type: item.type, bbox: item.bbox ?? undefined, polygon: item.polygon ?? undefined, obb: item.obb ?? undefined, source: item.source };
+}
 function TrashIcon() { return <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M3 6h18M19 6v14H5V6m3 0V4h8v2M10 11v6M14 11v6" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" /></svg>; }

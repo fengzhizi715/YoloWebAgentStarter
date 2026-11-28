@@ -72,7 +72,7 @@ export function StarterShell({ active, datasetName, onNavigate, locale = "zh", c
 }
 
 function NavigationButton({ item, active, labels, onNavigate }: { item: (typeof navigation)[number]; active: StarterSection; labels: Record<StarterSection, string>; onNavigate: (section: StarterSection) => void }) {
-  return <button className={active === item.id ? "starter-menu-item active" : "starter-menu-item"} onClick={() => onNavigate(item.id)}>
+  return <button type="button" aria-current={active === item.id ? "page" : undefined} className={active === item.id ? "starter-menu-item active" : "starter-menu-item"} onClick={() => onNavigate(item.id)}>
     {item.icon}<span>{labels[item.id]}</span>
   </button>;
 }

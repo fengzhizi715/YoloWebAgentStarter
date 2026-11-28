@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type SetStateAction } from "react";
 import { api } from "../api/client";
 import { TrainingActiveRunCard, liveMetricsFromTask } from "../components/training/TrainingActiveRunCard";
 import { TrainingComputeRail } from "../components/training/TrainingComputeRail";
 import { TrainingConfigPanel } from "../components/training/TrainingConfigPanel";
 import { TrainingHistoryGrid } from "../components/training/TrainingHistoryGrid";
 import { TrainingTaskDetailCard } from "../components/training/TrainingTaskDetailCard";
+import { restoreTrainingForm, trainingDraftKey } from "../training/draft";
 import {
   PRESETS,
   applyTaskToForm,
-  defaultForm,
   defaultModelFor,
   estimateMinutes,
   pickPreset,
@@ -31,14 +31,17 @@ interface Props {
   onFocusTaskConsumed?: () => void;
 }
 
-const DRAFT_KEY = "ywa.training.draft";
+export function TrainingView(props: Props) {
+  return <TrainingWorkspace key={props.dataset.id} {...props} />;
+}
 
-export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels, onAskAgent, focusTaskId, onFocusTaskConsumed }: Props) {
+function TrainingWorkspace({ datasets, dataset, onDatasetChange, onOpenModels, onAskAgent, focusTaskId, onFocusTaskConsumed }: Props) {
   const [tasks, setTasks] = useState<TrainingTask[]>([]);
   const [detailTaskId, setDetailTaskId] = useState<string>();
   const [logs, setLogs] = useState<TrainingLog>();
   const [summary, setSummary] = useState<TrainingSummary>();
-  const [form, setForm] = useState<TrainingFormState>(() => defaultForm(dataset.task_type));
+  const [form, setForm] = useState<TrainingFormState>(() => restoreTrainingForm(dataset));
+  const hasLocalEdits = useRef(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [devices, setDevices] = useState<TrainingDevice[]>([]);
   const [busy, setBusy] = useState(false);
@@ -104,15 +107,19 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
     }).catch((reason) => setError(errorMessage(reason)));
   }, []);
 
+  const editForm = (update: SetStateAction<TrainingFormState>) => {
+    hasLocalEdits.current = true;
+    setForm(update);
+  };
+
   useEffect(() => {
-    setForm(defaultForm(dataset.task_type));
-    setDetailTaskId(undefined);
-    setLogs(undefined);
-    setSummary(undefined);
-    setError("");
-    setNotice("");
-    setSplitRecovery(false);
-  }, [dataset.id, dataset.task_type]);
+    if (!hasLocalEdits.current) return;
+    try {
+      window.sessionStorage.setItem(trainingDraftKey(dataset.id), JSON.stringify({ datasetId: dataset.id, form }));
+    } catch {
+      // The form remains usable when the browser blocks storage.
+    }
+  }, [dataset.id, form]);
 
   useEffect(() => {
     if (!activeTask) return;
@@ -152,7 +159,7 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
 
   const applyPreset = (id: PresetId) => {
     const next = PRESETS[id];
-    setForm((prev) => ({
+    editForm((prev) => ({
       ...prev,
       epochs: next.epochs,
       batch_size: next.batch_size,
@@ -249,12 +256,21 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
   };
 
   const saveDraft = () => {
+    const key = trainingDraftKey(dataset.id);
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify({ datasetId: dataset.id, form }));
-      setNotice("草稿配置已保存到本机浏览器。");
+      window.localStorage.setItem(key, JSON.stringify({ datasetId: dataset.id, form }));
     } catch {
       setError("无法写入本地草稿。");
+      return;
     }
+    hasLocalEdits.current = false;
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      // The explicitly saved draft is already in local storage.
+    }
+    setError("");
+    setNotice("草稿配置已保存到本机浏览器。");
   };
 
   const parsedLive = useMemo(
@@ -332,7 +348,7 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
             advancedOpen={advancedOpen}
             summaryBottomBar={summaryBottomBar}
             onDatasetChange={onDatasetChange}
-            onFormChange={setForm}
+            onFormChange={editForm}
             onPreset={applyPreset}
             onAdvancedOpenChange={setAdvancedOpen}
             onSubmit={(event) => void start(event)}
@@ -366,7 +382,7 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
             onSearchChange={setExpSearch}
             onFilterChange={setExpFilter}
             onApplyTask={(task) => {
-              setForm(applyTaskToForm(task));
+              editForm(applyTaskToForm(task));
               setAdvancedOpen(true);
               setNotice(`已填入「${task.name}」的配置，可直接调整后提交。`);
               document.getElementById("training-config-anchor")?.scrollIntoView({ behavior: "smooth" });
@@ -402,7 +418,7 @@ export function TrainingView({ datasets, dataset, onDatasetChange, onOpenModels,
           busy={busy}
           canSubmit={canSubmit}
           riskText={riskText}
-          onFormChange={setForm}
+          onFormChange={editForm}
           onSaveDraft={saveDraft}
         />
       </div>

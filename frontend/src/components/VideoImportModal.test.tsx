@@ -88,17 +88,18 @@ describe("VideoImportModal", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(api.getVideoImport).toHaveBeenCalledWith("vid_1");
+    expect(api.getVideoImport).toHaveBeenCalledWith("vid_1", expect.any(AbortSignal));
   });
 
-  it("starts polling when a preflight task changes from waiting for confirmation to queued", async () => {
+  it.each([true, false])("delivers a slow import completion only while its dialog is open (open=%s)", async (open) => {
     const preflightTask = { ...failedTask, status: "pending" as const, start_requested: false, error_message: null };
     const queuedTask = { ...preflightTask, start_requested: true };
     const completedTask = { ...queuedTask, status: "completed" as const, dataset_id: "ds_1", generated_images: 2, progress_percent: 100 };
     const onCompleted = vi.fn();
     vi.mocked(api.createVideoImport).mockResolvedValue(preflightTask);
     vi.mocked(api.startVideoImport).mockResolvedValue(queuedTask);
-    vi.mocked(api.getVideoImport).mockResolvedValue(completedTask);
+    let finish!: (task: VideoImportTask) => void;
+    vi.mocked(api.getVideoImport).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
     await act(async () => {
       root?.render(<VideoImportModal onClose={vi.fn()} onCompleted={onCompleted} />);
     });
@@ -114,11 +115,18 @@ describe("VideoImportModal", () => {
     });
     await act(async () => Array.from(container?.querySelectorAll<HTMLButtonElement>("button") ?? []).find((item) => item.textContent === "开始导入")?.click());
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(2500);
     });
 
-    expect(api.getVideoImport).toHaveBeenCalledWith("vid_1");
-    expect(onCompleted).toHaveBeenCalledWith(completedTask);
-    expect(container?.textContent).toContain("导入完成");
+    expect(api.getVideoImport).toHaveBeenCalledTimes(1);
+    if (!open) act(() => root?.render(null));
+    await act(async () => finish(completedTask));
+    if (open) {
+      expect(onCompleted).toHaveBeenCalledOnce();
+      expect(onCompleted).toHaveBeenCalledWith(completedTask);
+      expect(container?.textContent).toContain("导入完成");
+    } else {
+      expect(onCompleted).not.toHaveBeenCalled();
+    }
   });
 });

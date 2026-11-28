@@ -430,7 +430,8 @@ input:focus, select:focus, textarea:focus { border-color: #6682e5; box-shadow: 0
 .annotation-delete-button { display: grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; padding: 0; border: 1px solid transparent; border-radius: 6px; color: #8994a8; background: transparent; cursor: pointer; }
 .annotation-delete-button:hover, .annotation-delete-button:focus-visible { border-color: #efc0c0; color: #b83a3a; background: #fff0f0; }
 .annotation-delete-button svg { display: block; }
-.leave-confirm-backdrop { z-index: 50; }
+.leave-confirm-backdrop { z-index: 50; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; }
+.leave-confirm-backdrop::backdrop { background: transparent; }
 .leave-confirm-dialog { max-width: 440px; }
 .annotation-save-state { margin-left: 6px; color: #28723e; font-weight: 700; }
 .annotation-save-state.dirty { color: #b06a00; }
